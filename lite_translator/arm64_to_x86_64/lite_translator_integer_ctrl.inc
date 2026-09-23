@@ -429,55 +429,34 @@
   }
 
   void CompareAndBranch(bool is_nonzero, bool is_64bit, Register src, int32_t offset) {
-    Assembler::Label* cont = as_.MakeLabel();
-    // Test the register for zero/nonzero.
     if (is_64bit) {
       as_.Testq(src, src);
     } else {
       as_.Testl(src, src);
     }
-    // Jump to continuation (fall through) on the NOT-taken case.
-    if (is_nonzero) {
-      // CBNZ: branch if nonzero, so skip branch (fall through) if zero.
-      as_.Jcc(Condition::kEqual, *cont);
-    } else {
-      // CBZ: branch if zero, so skip branch (fall through) if nonzero.
-      as_.Jcc(Condition::kNotEqual, *cont);
-    }
-    // forward branch extension with back-edge detection
-    GuestAddr target = GetInsnAddr() + offset;
-    if (offset <= 0) {
-      // Backward branch: end region to prevent infinite loops.
-      is_region_end_reached_ = true;
-    }
-    ExitRegionOrLoop(target);
-    as_.Bind(cont);
+    // CBNZ: taken if nonzero. CBZ: taken if zero.
+    Condition taken_cc = is_nonzero ? Condition::kNotEqual : Condition::kEqual;
+    Condition not_taken_cc = is_nonzero ? Condition::kEqual : Condition::kNotEqual;
+    EmitConditionalExit(
+        GetInsnAddr() + offset,
+        [&](const Assembler::Label& l) { as_.Jcc(taken_cc, l); },
+        [&](const Assembler::Label& l) { as_.Jcc(not_taken_cc, l); });
   }
 
   void TestAndBranch(bool is_nonzero, Register src, uint8_t bit, int32_t offset) {
-    Assembler::Label* cont = as_.MakeLabel();
     // BT sets CF if the specified bit is set.
     if (bit >= 32) {
       as_.Btq(src, static_cast<int8_t>(bit));
     } else {
       as_.Btl(src, static_cast<int8_t>(bit));
     }
-    // Jump to continuation (fall through) on the NOT-taken case.
-    if (is_nonzero) {
-      // TBNZ: branch if bit set (CF=1), so skip if CF=0.
-      as_.Jcc(Condition::kNotCarry, *cont);
-    } else {
-      // TBZ: branch if bit clear (CF=0), so skip if CF=1.
-      as_.Jcc(Condition::kCarry, *cont);
-    }
-    // forward branch extension with back-edge detection
-    GuestAddr target = GetInsnAddr() + offset;
-    if (offset <= 0) {
-      // Backward branch: end region to prevent infinite loops.
-      is_region_end_reached_ = true;
-    }
-    ExitRegionOrLoop(target);
-    as_.Bind(cont);
+    // TBNZ: taken if bit set (CF=1). TBZ: taken if bit clear (CF=0).
+    Condition taken_cc = is_nonzero ? Condition::kCarry : Condition::kNotCarry;
+    Condition not_taken_cc = is_nonzero ? Condition::kNotCarry : Condition::kCarry;
+    EmitConditionalExit(
+        GetInsnAddr() + offset,
+        [&](const Assembler::Label& l) { as_.Jcc(taken_cc, l); },
+        [&](const Assembler::Label& l) { as_.Jcc(not_taken_cc, l); });
   }
 
   // ARM64 TBI (Top Byte Ignore): mask the top 8 bits of an
@@ -485,6 +464,9 @@
   // the top byte of pointers in load/store; x86 doesn't, so we must clear it
   // ourselves. Returns a temp register holding (base & 0x00FFFFFFFFFFFFFF).
   Register ApplyTbi(Register base) {
+    if (IsUntagged(base)) {
+      return base;
+    }
     Register tbi = AllocTempReg();
     as_.Movq(tbi, base);
     as_.Shlq(tbi, static_cast<int8_t>(8));
@@ -581,6 +563,9 @@
     as_.Movq(result, base);
     if (offset != 0) {
       as_.Addq(result, offset);
+    }
+    if (IsUntagged(base)) {
+      MarkUntagged(result);
     }
     return result;
   }

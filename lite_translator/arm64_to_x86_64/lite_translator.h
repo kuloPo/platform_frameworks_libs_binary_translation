@@ -17,6 +17,7 @@
 #ifndef BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_H_
 #define BERBERIS_LITE_TRANSLATOR_ARM64_TO_X86_64_H_
 
+#include <array>
 #include <bitset>
 #include <cstdint>
 #include <tuple>
@@ -120,16 +121,43 @@ class LiteTranslator {
     as_.Movq({.base = Assembler::rbp, .disp = offset}, value);
   }
 
+  // SP is mapped like a general register (slot kSpSlot) so prologue/epilogue
+  // sequences (stp/ldp/str/ldr [sp], sub/add sp) keep it in a host register
+  // instead of reloading and rewriting ThreadState.cpu.sp for every access.
+  // Every region exit goes through StoreMappedRegs (or a snapshot of it), so
+  // cpu.sp is always current whenever anything outside the region reads it.
   Register GetSp() {
+    if (!success()) return no_register;
+    if (IsRegMappingEnabled()) {
+      auto [mapped_reg, is_new_mapping] = GetMappedRegisterOrMap(kSpSlot);
+      if (!success()) {
+        success_ = true;
+      } else {
+        if (is_new_mapping) {
+          as_.Movq(mapped_reg, {.base = Assembler::rbp, .disp = GuestSlotOffset(kSpSlot)});
+        }
+        MarkUntagged(mapped_reg);
+        return mapped_reg;
+      }
+    }
     Register result = AllocTempReg();
-    int32_t offset = offsetof(ThreadState, cpu.sp);
-    as_.Movq(result, {.base = Assembler::rbp, .disp = offset});
+    as_.Movq(result, {.base = Assembler::rbp, .disp = GuestSlotOffset(kSpSlot)});
+    MarkUntagged(result);
     return result;
   }
 
   void SetSp(Register value) {
-    int32_t offset = offsetof(ThreadState, cpu.sp);
-    as_.Movq({.base = Assembler::rbp, .disp = offset}, value);
+    if (!success()) return;
+    if (IsRegMappingEnabled()) {
+      auto [mapped_reg, _] = GetMappedRegisterOrMap(kSpSlot);
+      if (success()) {
+        as_.Movq(mapped_reg, value);
+        gp_maintainer_.NoticeModified(kSpSlot);
+        return;
+      }
+      success_ = true;
+    }
+    as_.Movq({.base = Assembler::rbp, .disp = GuestSlotOffset(kSpSlot)}, value);
   }
 
   [[nodiscard]] Register GetImm(uint64_t imm) {
@@ -150,7 +178,93 @@ class LiteTranslator {
     return result;
   }
 
-  void StoreMappedRegs() { StoreMappedRegs(ModifiedMappedRegs()); }
+  void StoreMappedRegs() {
+    if (!IsRegMappingEnabled()) {
+      return;
+    }
+    for (unsigned i = 0; i < kNumMappedSlots; i++) {
+      if (gp_maintainer_.IsModified(i)) {
+        auto mapped_reg = gp_maintainer_.GetMapped(i);
+        as_.Movq({.base = Assembler::rbp, .disp = GuestSlotOffset(i)}, mapped_reg);
+      }
+    }
+  }
+
+  static constexpr unsigned kSpSlot = kNumGuestRegs;
+  static constexpr unsigned kNumMappedSlots = kNumGuestRegs + 1;
+
+  // Byte offset in ThreadState of mapped guest slot `slot` (x0..x30, then SP).
+  static int32_t GuestSlotOffset(unsigned slot) {
+    if (slot == kSpSlot) {
+      return static_cast<int32_t>(offsetof(ThreadState, cpu.sp));
+    }
+    return static_cast<int32_t>(offsetof(ThreadState, cpu.x[0]) + slot * 8);
+  }
+
+  // Record the guest slots and their host registers at each side exit or fault.
+  struct ExitSnapshot {
+    uint8_t num_regs = 0;
+    bool fp_dirty = false;
+    struct Mapping {
+      uint8_t slot;
+      Register host = no_register;
+    };
+    std::array<Mapping, kNumMappedSlots> regs{};
+  };
+
+  ExitSnapshot TakeExitSnapshot() {
+    ExitSnapshot snap;
+    snap.fp_dirty = fp_dirty_;
+    if (IsRegMappingEnabled()) {
+      for (unsigned i = 0; i < kNumMappedSlots; i++) {
+        if (gp_maintainer_.IsModified(i)) {
+          snap.regs[snap.num_regs++] = {static_cast<uint8_t>(i), gp_maintainer_.GetMapped(i)};
+        }
+      }
+    }
+    return snap;
+  }
+
+  // Recovery exit for the memory access whose recovery point is `label`:
+  // flush the state as of this instruction and leave generated code at the
+  // current guest pc (the signal is then delivered by the dispatcher).
+  void AddRecoveryExit(Assembler::Label* label) {
+    deferred_exits_.push_back({label, GetInsnAddr(), /* is_dispatch */ false, TakeExitSnapshot()});
+  }
+
+  // Taken side of a conditional branch: flush and dispatch to `target`.
+  void DeferSideExit(Assembler::Label* label, GuestAddr target) {
+    deferred_exits_.push_back({label, target, /* is_dispatch */ true, TakeExitSnapshot()});
+  }
+
+  void EmitDeferredExits();
+
+  // Emits the taken side of a conditional branch to `target`. Static
+  // prediction decides the layout: a backward target (loop back-edge) is
+  // likely taken, so its exit stays on the fall-through path and only the
+  // (rare) loop exit jumps; a forward target is likely not taken, so its exit
+  // goes out of line and the continuing path stays straight-line.
+  // `jump_if_taken(label)` / `jump_if_not_taken(label)` emit the host
+  // conditional jump for the respective guest outcome.
+  template <typename JumpIfTaken, typename JumpIfNotTaken>
+  void EmitConditionalExit(GuestAddr target,
+                           JumpIfTaken jump_if_taken,
+                           JumpIfNotTaken jump_if_not_taken) {
+    if (target <= GetInsnAddr()) {
+      Assembler::Label* cont = as_.MakeLabel();
+      jump_if_not_taken(*cont);
+      ExitRegionOrLoop(target);
+      as_.Bind(cont);
+      if (params_.allow_in_region_loops && target == start_pc_) {
+        is_region_end_reached_ = true;
+        ExitRegion(GetInsnAddr() + 4);
+      }
+    } else {
+      Assembler::Label* taken = as_.MakeLabel();
+      jump_if_taken(*taken);
+      DeferSideExit(taken, target);
+    }
+  }
 
   //
   // Region exit methods.
@@ -159,21 +273,6 @@ class LiteTranslator {
   void ExitGeneratedCode(GuestAddr target);
   void ExitRegion(GuestAddr target);
   void ExitRegionIndirect(Register target);
-
-  // Binds recovery_label (the fault handler of the memory access just emitted)
-  // to an exit to the current guest instruction. The exit stub goes out of
-  // line, after the region's last exit (EmitRecoveryExits), so the fault-free
-  // path falls through the access instead of jumping over an inline stub after
-  // every load and store. The stub flushes the mapped registers modified so
-  // far and mirrors MXCSR if FP work happened so far: exactly what an inline
-  // ExitGeneratedCode(GetInsnAddr()) at this point would emit.
-  void AddRecoveryExit(AssemblerBase::Label* recovery_label) {
-    recovery_exits_.push_back({recovery_label, GetInsnAddr(), ModifiedMappedRegs(), fp_dirty_});
-  }
-
-  // Emits the stubs AddRecoveryExit deferred. Call once, after the region's
-  // final exit, before finalizing the assembler.
-  void EmitRecoveryExits();
 
   // Mirror host MXCSR cumulative exception bits into emulated_fpsr at ARM FPSR
   // positions. Called from every region-exit path: System V x86_64 ABI lets
@@ -228,6 +327,12 @@ class LiteTranslator {
   void FreeTempRegs() {
     gp_allocator_.FreeTemps();
     simd_allocator_.FreeTemps();
+    // Temps die at the end of the instruction; only the SP's permanent host
+    // register stays known-untagged.
+    untagged_regs_ = 0;
+    if (IsRegMappingEnabled() && gp_maintainer_.IsMapped(kSpSlot)) {
+      MarkUntagged(gp_maintainer_.GetMapped(kSpSlot));
+    }
   }
 
   // In-region self-loops (LiteTranslateParams::allow_in_region_loops).
@@ -245,8 +350,8 @@ class LiteTranslator {
   //    recovery stub stores what any iteration may have changed. A back-edge
   //    reached after a new mapping (state differing from the head's) exits.
   struct LoopEntryState {
-    std::bitset<kNumGuestRegs> mapped;
-    std::bitset<kNumGuestRegs> modified;
+    std::bitset<kNumMappedSlots> mapped;
+    std::bitset<kNumMappedSlots> modified;
     bool fp_dirty = false;
   };
 
@@ -254,10 +359,10 @@ class LiteTranslator {
 
   [[nodiscard]] LoopEntryState CaptureLoopEntryState() {
     LoopEntryState state;
-    for (unsigned i = 0; i < kNumGuestRegs; i++) {
+    for (unsigned i = 0; i < kNumMappedSlots; i++) {
       state.mapped[i] = gp_maintainer_.IsMapped(i);
+      state.modified[i] = gp_maintainer_.IsModified(i);
     }
-    state.modified = ModifiedMappedRegs();
     state.fp_dirty = fp_dirty_;
     return state;
   }
@@ -272,26 +377,6 @@ class LiteTranslator {
 
   bool IsRegMappingEnabled() { return params_.enable_reg_mapping; }
 
-  std::bitset<kNumGuestRegs> ModifiedMappedRegs() {
-    std::bitset<kNumGuestRegs> modified;
-    if (IsRegMappingEnabled()) {
-      for (unsigned i = 0; i < kNumGuestRegs; i++) {
-        modified[i] = gp_maintainer_.IsModified(i);
-      }
-    }
-    return modified;
-  }
-
-  void StoreMappedRegs(const std::bitset<kNumGuestRegs>& modified) {
-    for (unsigned i = 0; i < kNumGuestRegs; i++) {
-      if (modified[i]) {
-        auto mapped_reg = gp_maintainer_.GetMapped(i);
-        int32_t offset = offsetof(ThreadState, cpu.x[0]) + i * 8;
-        as_.Movq({.base = Assembler::rbp, .disp = offset}, mapped_reg);
-      }
-    }
-  }
-
   std::tuple<Register, bool> GetMappedRegisterOrMap(int reg) {
     if (gp_maintainer_.IsMapped(reg)) {
       return {gp_maintainer_.GetMapped(reg), false};
@@ -305,6 +390,17 @@ class LiteTranslator {
     }
     success_ = false;
     return {Assembler::no_register, false};
+  }
+
+  // Host registers known to hold an untagged guest address (SP, or SP plus
+  // an offset computed in the current instruction). Loads and stores through
+  // them skip the TBI mask: Linux never hands out a tagged stack pointer, and
+  // stack tagging schemes (HWASan, MTE stack) tag pointers *to* stack slots,
+  // never SP itself.
+  void MarkUntagged(Register reg) { untagged_regs_ |= 1u << reg.GetPhysicalIndex(); }
+  bool IsUntagged(Register reg) const {
+    Register r = reg;
+    return (untagged_regs_ >> r.GetPhysicalIndex()) & 1;
   }
 
   Register AllocTempReg() {
@@ -713,8 +809,16 @@ class LiteTranslator {
   bool success_;
   GuestAddr pc_;
   const GuestAddr start_pc_;
+
+  struct DeferredExit {
+    Assembler::Label* label;
+    GuestAddr target;
+    bool is_dispatch;
+    ExitSnapshot snapshot;
+  };
+
   Allocator<Register> gp_allocator_;
-  RegisterFileMaintainer<Register, kNumGuestRegs> gp_maintainer_;
+  RegisterFileMaintainer<Register, kNumMappedSlots> gp_maintainer_;
   Allocator<SimdRegister> simd_allocator_;
   const LiteTranslateParams params_;
   bool is_region_end_reached_;
@@ -722,19 +826,12 @@ class LiteTranslator {
   bool fp_dirty_;
   // Set while a NonRaisingSimdScope is open.
   bool in_non_raising_simd_insn_ = false;
-  // Fault exits deferred by AddRecoveryExit, with the state captured at the
-  // faulting access.
-  struct RecoveryExit {
-    AssemblerBase::Label* label;
-    GuestAddr pc;
-    std::bitset<kNumGuestRegs> modified;
-    bool fp_dirty;
-  };
-  std::vector<RecoveryExit> recovery_exits_;
   // In-region loop state (see LoopEntryState).
   Assembler::Label* loop_head_ = nullptr;
   bool mapped_after_loop_head_ = false;
   bool saw_self_back_edge_ = false;
+  uint32_t untagged_regs_ = 0;
+  std::vector<DeferredExit> deferred_exits_;
 };
 
 }  // namespace berberis

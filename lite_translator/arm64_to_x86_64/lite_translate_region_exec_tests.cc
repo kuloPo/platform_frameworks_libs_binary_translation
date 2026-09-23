@@ -48979,11 +48979,13 @@ TEST_F(Arm64LiteTranslateRegionTest, StxrUnderRegisterPressureJit) {
       0xb5ffffaaU,  // cbnz x10, back to ldxr
       0x8b010000U,  // add x0, x0, x1
   };
-  // The conditional branch ends the lite region: the region exits at the
-  // post-loop instruction, one insn short of the array end.
-  EXPECT_TRUE(Run(llsc, ToGuestAddr(llsc) + sizeof(llsc) - 4));
+  // The backward conditional branch does not end the lite region (its taken
+  // side leaves through a side exit), so the post-loop add is translated
+  // inline and the region runs to the array end.
+  EXPECT_TRUE(Run(llsc, ToGuestAddr(llsc) + sizeof(llsc)));
   EXPECT_EQ(counter, 8u);
   EXPECT_EQ(state_.cpu.x[10], 0u);
+  EXPECT_EQ(state_.cpu.x[0], 30u);  // mov x0, #10; mov x1, #20; add x0, x0, x1
 }
 
 TEST_F(Arm64LiteTranslateRegionTest, Int64LaneMiscJit) {

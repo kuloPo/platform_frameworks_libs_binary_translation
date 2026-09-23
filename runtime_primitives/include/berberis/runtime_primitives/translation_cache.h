@@ -122,6 +122,13 @@ class TranslationCache {
     GetHostCodePtrWritable(pc)->store(kEntryNotTranslated);  // set default value.
   }
 
+  // region digitalis
+  // Whether `pc` is a stop point, i.e. execution must return to the dispatcher
+  // there. Region formation ends before such a pc so a region that runs through
+  // it cannot skip the stop. Lookup-only: never allocates a table level.
+  [[nodiscard]] bool IsStop(GuestAddr pc) const { return address_map_.Get(pc) == kEntryStop; }
+  // endregion
+
   // Inserts NotTranslated entry for the given PC if not inserted already. Then transitions from
   // NotTranslated state to Translating, or returns nullptr if the entry has not yet been
   // interpreted at least counter_threshold times, in which case the entry's interpretation counter

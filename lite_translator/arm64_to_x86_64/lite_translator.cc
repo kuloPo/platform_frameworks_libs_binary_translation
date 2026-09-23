@@ -121,23 +121,6 @@ void LiteTranslator::Svc(uint16_t imm) {
   EmitSyscall(&as_, GetInsnAddr());
 }
 
-void LiteTranslator::EmitRecoveryExits() {
-  // Each stub runs only after a fault, so it may use the capture-time state:
-  // the mappings it stores never change once made, and the MXCSR mirror is
-  // gated on the FP work done before the faulting access.
-  bool fp_dirty = fp_dirty_;
-  for (const auto& exit : recovery_exits_) {
-    as_.Bind(exit.label);
-    StoreMappedRegs(exit.modified);
-    fp_dirty_ = exit.fp_dirty;
-    EmitMxcsrToFpsrMirror();
-    as_.Movq(as_.rax, exit.pc);
-    EmitExitGeneratedCode(&as_, as_.rax);
-  }
-  fp_dirty_ = fp_dirty;
-  recovery_exits_.clear();
-}
-
 void LiteTranslator::ExitRegion(GuestAddr target) {
   StoreMappedRegs();
   EmitMxcsrToFpsrMirror();
@@ -151,7 +134,7 @@ void LiteTranslator::ExitRegion(GuestAddr target) {
 
 void LiteTranslator::EmitLoopHead(const LoopEntryState& state) {
   CHECK(loop_head_ == nullptr);
-  for (unsigned i = 0; i < kNumGuestRegs; i++) {
+  for (unsigned i = 0; i < kNumMappedSlots; i++) {
     if (!state.mapped[i]) {
       continue;
     }
@@ -160,8 +143,7 @@ void LiteTranslator::EmitLoopHead(const LoopEntryState& state) {
     auto [mapped_reg, is_new_mapping] = GetMappedRegisterOrMap(i);
     CHECK(success());
     CHECK(is_new_mapping);
-    int32_t offset = offsetof(ThreadState, cpu.x[0]) + i * 8;
-    as_.Movq(mapped_reg, {.base = Assembler::rbp, .disp = offset});
+    as_.Movq(mapped_reg, {.base = Assembler::rbp, .disp = GuestSlotOffset(i)});
     if (state.modified[i]) {
       gp_maintainer_.NoticeModified(i);
     }
@@ -225,22 +207,44 @@ void LiteTranslator::ExitRegionIndirect(Register target) {
 //   V = bit 0  (CPUState::kFlagOverflow)
 //
 void LiteTranslator::BranchCond(Decoder::Condition cond, int32_t offset) {
-  Assembler::Label* cont = as_.MakeLabel();
-
-  // Jump over the branch-taken path (to cont) when the condition is not
-  // satisfied. EmitJumpIfCondNotMet tests cpu.flags in memory directly.
-  EmitJumpIfCondNotMet(cond, *cont);
-
-  // forward branch extension with back-edge detection
   GuestAddr target = GetInsnAddr() + offset;
-  if (offset <= 0) {
-    // Backward branch (or self-loop): end region to prevent infinite loops.
+  if (cond == Decoder::Condition::kAl || cond == Decoder::Condition::kNv) {
+    // Always taken: an unconditional branch.
     is_region_end_reached_ = true;
+    ExitRegionOrLoop(target);
+    return;
   }
-  // Taken path: exit to the branch target, or loop to the region start.
-  ExitRegionOrLoop(target);
-  // Fall-through: continue translating if forward branch (is_region_end_reached_ not set).
-  as_.Bind(cont);
+  // Jumping when the inverted condition is NOT met is exactly "jump when cond
+  // is met" (ARM conditions come in complementary pairs differing in bit 0).
+  auto inverted = static_cast<Decoder::Condition>(static_cast<uint8_t>(cond) ^ 1);
+  EmitConditionalExit(
+      target,
+      [&](const Assembler::Label& l) { EmitJumpIfCondNotMet(inverted, l); },
+      [&](const Assembler::Label& l) { EmitJumpIfCondNotMet(cond, l); });
+}
+
+void LiteTranslator::EmitDeferredExits() {
+  // Stubs are emitted after the region's final exit, so the fall-through path
+  // never runs through them. Each flushes exactly the guest state that was
+  // live-modified where it was recorded.
+  for (const DeferredExit& exit : deferred_exits_) {
+    as_.Bind(exit.label);
+    for (unsigned i = 0; i < exit.snapshot.num_regs; i++) {
+      const auto& mapping = exit.snapshot.regs[i];
+      as_.Movq({.base = Assembler::rbp, .disp = GuestSlotOffset(mapping.slot)}, mapping.host);
+    }
+    bool saved_fp_dirty = fp_dirty_;
+    fp_dirty_ = exit.snapshot.fp_dirty;
+    EmitMxcsrToFpsrMirror();
+    fp_dirty_ = saved_fp_dirty;
+    if (exit.is_dispatch && params_.allow_dispatch) {
+      EmitDirectDispatch(&as_, exit.target, /* check_pending_signals */ true);
+    } else {
+      as_.Movq(as_.rax, exit.target);
+      EmitExitGeneratedCode(&as_, as_.rax);
+    }
+  }
+  deferred_exits_.clear();
 }
 
 //

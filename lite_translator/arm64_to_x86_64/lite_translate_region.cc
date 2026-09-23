@@ -25,6 +25,7 @@
 #include "berberis/decoder/arm64/decoder.h"
 #include "berberis/decoder/arm64/semantics_player.h"
 #include "berberis/guest_state/guest_addr.h"
+#include "berberis/runtime_primitives/translation_cache.h"
 
 #include "arm64_to_x86_64/lite_translator.h"
 
@@ -34,7 +35,7 @@ namespace {
 
 void Finalize(LiteTranslator* translator, GuestAddr pc) {
   translator->ExitRegion(pc);
-  translator->EmitRecoveryExits();
+  translator->EmitDeferredExits();
   translator->as()->Finalize();
 }
 
@@ -73,7 +74,12 @@ PassResult TranslatePass(GuestAddr start_pc,
     translator.EmitLoopHead(*loop_entry);
   }
 
+  TranslationCache* cache = TranslationCache::GetInstance();
   while (translator.GetInsnAddr() < params.end_pc && !translator.is_region_end_reached()) {
+    // Never run through a stop point: it must stay a region boundary.
+    if (translator.GetInsnAddr() != start_pc && cache->IsStop(translator.GetInsnAddr())) {
+      break;
+    }
     // No early termination on register pressure: the allocator reserves a
     // fixed block of temp registers (Allocator::kReservedTempRegs) that
     // permanent mappings can never consume, so once the mapping pool is full,
@@ -100,8 +106,6 @@ PassResult TranslatePass(GuestAddr start_pc,
     translator.IncrementInsnAddr(insn_size);
   }
 
-  // A back-edge to the start always ends the region, so this is the state
-  // every back-edge leaves.
   auto loop_state = translator.CaptureLoopEntryState();
   Finalize(&translator, translator.GetInsnAddr());
 
