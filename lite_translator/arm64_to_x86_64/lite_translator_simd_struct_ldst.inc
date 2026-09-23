@@ -110,9 +110,9 @@
           as_.Addq(new_base, rm_val);
         }
         if (rn == 31) {
-          SetSp(new_base);
+          SetSpNoRename(new_base);
         } else {
-          SetReg(rn, new_base);
+          SetRegNoRename(rn, new_base);
         }
       }
       return;
@@ -170,9 +170,9 @@
         as_.Addq(new_base, rm_val);
       }
       if (rn == 31) {
-        SetSp(new_base);
+        SetSpNoRename(new_base);
       } else {
-        SetReg(rn, new_base);
+        SetRegNoRename(rn, new_base);
       }
     }
   }
@@ -333,9 +333,9 @@
         as_.Addq(new_base, rm_val);
       }
       if (args.rn == 31) {
-        SetSp(new_base);
+        SetSpNoRename(new_base);
       } else {
-        SetReg(args.rn, new_base);
+        SetRegNoRename(args.rn, new_base);
       }
     }
   }

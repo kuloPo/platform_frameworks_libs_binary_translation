@@ -94,19 +94,43 @@ class LiteTranslator {
           int32_t offset = offsetof(ThreadState, cpu.x[0]) + reg * 8;
           as_.Movq(mapped_reg, {.base = Assembler::rbp, .disp = offset});
         }
+        if (IsSlotUntagged(reg)) {
+          MarkUntagged(mapped_reg);
+        }
         return mapped_reg;
       }
     }
     Register result = AllocTempReg();
     int32_t offset = offsetof(ThreadState, cpu.x[0]) + reg * 8;
     as_.Movq(result, {.base = Assembler::rbp, .disp = offset});
+    if (IsSlotUntagged(reg)) {
+      MarkUntagged(result);
+    }
     return result;
   }
 
+  // Writes a guest register. When `value` is a temp of the current
+  // instruction it simply becomes the register's new home (no copy); the old
+  // home is released at the end of the instruction. Callers must not modify
+  // `value` afterwards. The SemanticsPlayer only calls this once the
+  // instruction's result is final; helpers that keep using a temp after
+  // writing it to a guest register use SetRegNoRename.
   void SetReg(uint8_t reg, Register value) {
     CHECK_LT(reg, std::size(ThreadState{}.cpu.x));
     // bail early if already in error state (e.g. from Undefined())
     if (!success()) return;
+    if (TryRenameInto(reg, value)) {
+      SetSlotUntagged(reg, IsUntagged(value));
+      return;
+    }
+    SetRegNoRename(reg, value);
+  }
+
+  void SetRegNoRename(uint8_t reg, Register value) {
+    CHECK_LT(reg, std::size(ThreadState{}.cpu.x));
+    // bail early if already in error state (e.g. from Undefined())
+    if (!success()) return;
+    SetSlotUntagged(reg, IsUntagged(value));
     if (IsRegMappingEnabled()) {
       auto [mapped_reg, _] = GetMappedRegisterOrMap(reg);
       if (success()) {
@@ -119,6 +143,29 @@ class LiteTranslator {
     }
     int32_t offset = offsetof(ThreadState, cpu.x[0]) + reg * 8;
     as_.Movq({.base = Assembler::rbp, .disp = offset}, value);
+  }
+
+  // MOV Xd, Xm / MOV Wd, Wm (ORR Rd, ZR, Rm). One host move, straight into the
+  // destination's new home.
+  void MoveRegister(uint8_t dst, uint8_t src, bool is_64bit) {
+    if (!success()) return;
+    Register value = AllocTempReg();
+    if (!success()) return;
+    if (src == 31) {
+      as_.Movl(value, int32_t{0});
+    } else {
+      Register src_reg = GetReg(src);
+      if (!success()) return;
+      if (is_64bit) {
+        as_.Movq(value, src_reg);
+        if (IsUntagged(src_reg)) {
+          MarkUntagged(value);
+        }
+      } else {
+        as_.Movl(value, src_reg);  // zero-extends
+      }
+    }
+    SetReg(dst, value);
   }
 
   // SP is mapped like a general register (slot kSpSlot) so prologue/epilogue
@@ -148,6 +195,14 @@ class LiteTranslator {
 
   void SetSp(Register value) {
     if (!success()) return;
+    if (TryRenameInto(kSpSlot, value)) {
+      return;
+    }
+    SetSpNoRename(value);
+  }
+
+  void SetSpNoRename(Register value) {
+    if (!success()) return;
     if (IsRegMappingEnabled()) {
       auto [mapped_reg, _] = GetMappedRegisterOrMap(kSpSlot);
       if (success()) {
@@ -160,6 +215,23 @@ class LiteTranslator {
     as_.Movq({.base = Assembler::rbp, .disp = GuestSlotOffset(kSpSlot)}, value);
   }
 
+  // Makes the temp `value` the new home of guest slot `slot` (see SetReg).
+  bool TryRenameInto(unsigned slot, Register value) {
+    // Each back-edge must enter the loop with its preloaded register homes.
+    if (loop_head_ != nullptr || !IsRegMappingEnabled() || !gp_allocator_.IsTemp(value)) {
+      return false;
+    }
+    if (gp_maintainer_.IsMapped(slot)) {
+      gp_allocator_.Release(gp_maintainer_.GetMapped(slot));
+    } else if (!gp_allocator_.CanAddPermanent()) {
+      return false;
+    }
+    gp_allocator_.PromoteTemp(value);
+    gp_maintainer_.Map(slot, value);
+    gp_maintainer_.NoticeModified(slot);
+    return true;
+  }
+
   [[nodiscard]] Register GetImm(uint64_t imm) {
     Register imm_reg = AllocTempReg();
     as_.Movq(imm_reg, imm);
@@ -169,12 +241,6 @@ class LiteTranslator {
   [[nodiscard]] Register Copy(Register value) {
     Register result = AllocTempReg();
     as_.Movq(result, value);
-    return result;
-  }
-
-  [[nodiscard]] Register Copy32(Register value) {
-    Register result = AllocTempReg();
-    as_.Movl(result, value);
     return result;
   }
 
@@ -398,6 +464,16 @@ class LiteTranslator {
   // stack tagging schemes (HWASan, MTE stack) tag pointers *to* stack slots,
   // never SP itself.
   void MarkUntagged(Register reg) { untagged_regs_ |= 1u << reg.GetPhysicalIndex(); }
+  // Per guest register: the value it holds is a known-untagged address (e.g.
+  // produced by ADRP/ADR, possibly plus an offset). Cleared by any other write.
+  bool IsSlotUntagged(unsigned slot) const { return (untagged_slots_ >> slot) & 1; }
+  void SetSlotUntagged(unsigned slot, bool untagged) {
+    if (untagged) {
+      untagged_slots_ |= 1u << slot;
+    } else {
+      untagged_slots_ &= ~(1u << slot);
+    }
+  }
   bool IsUntagged(Register reg) const {
     Register r = reg;
     return (untagged_regs_ >> r.GetPhysicalIndex()) & 1;
@@ -817,7 +893,7 @@ class LiteTranslator {
     ExitSnapshot snapshot;
   };
 
-  Allocator<Register> gp_allocator_;
+  GpRegAllocator gp_allocator_;
   RegisterFileMaintainer<Register, kNumMappedSlots> gp_maintainer_;
   Allocator<SimdRegister> simd_allocator_;
   const LiteTranslateParams params_;
@@ -831,6 +907,7 @@ class LiteTranslator {
   bool mapped_after_loop_head_ = false;
   bool saw_self_back_edge_ = false;
   uint32_t untagged_regs_ = 0;
+  uint32_t untagged_slots_ = 0;
   std::vector<DeferredExit> deferred_exits_;
 };
 

@@ -31,6 +31,21 @@
   Register AddSubImm(bool is_sub, bool set_flags, bool is_64bit,
                      Register src, uint32_t imm) {
     Register res = AllocTempReg();
+    if (!set_flags) {
+      // One LEA computes src +/- imm into the result temp (which SetReg then
+      // adopts as the destination's home). The 32-bit form wraps and
+      // zero-extends exactly like a W-register ADD/SUB.
+      int32_t disp = is_sub ? -static_cast<int32_t>(imm) : static_cast<int32_t>(imm);
+      if (is_64bit) {
+        as_.Leaq(res, {.base = src, .disp = disp});
+      } else {
+        as_.Leal(res, {.base = src, .disp = disp});
+      }
+      if (is_64bit && IsUntagged(src)) {
+        MarkUntagged(res);  // e.g. `add x29, sp, #16` / `sub sp, sp, #32`
+      }
+      return res;
+    }
     if (is_64bit) {
       as_.Movq(res, src);
       // Always emit the op when setting flags (even imm==0) so EFLAGS are valid.
@@ -156,6 +171,8 @@
       target = pc + offset;
     }
     as_.Movq(res, target);
+    // A PC-relative address points into a mapped guest image: never tagged.
+    MarkUntagged(res);
     return res;
   }
 
@@ -560,10 +577,7 @@
 
   Register AddImm(Register base, int32_t offset) {
     Register result = AllocTempReg();
-    as_.Movq(result, base);
-    if (offset != 0) {
-      as_.Addq(result, offset);
-    }
+    as_.Leaq(result, {.base = base, .disp = offset});
     if (IsUntagged(base)) {
       MarkUntagged(result);
     }

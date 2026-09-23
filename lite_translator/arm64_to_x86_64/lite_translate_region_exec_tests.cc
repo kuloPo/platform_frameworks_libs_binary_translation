@@ -7980,6 +7980,31 @@ TEST_F(Arm64LiteTranslateRegionTest, LdxpLoadsPairX) {
   EXPECT_EQ(state_.cpu.reservation_address, ToGuestAddr(&pair_mem));
 }
 
+TEST_F(Arm64LiteTranslateRegionTest, RenamedRegistersSurviveExclusivePairX) {
+  alignas(16) uint64_t words[] = {0x123456789abcdef0ULL, 0xfedcba9876543210ULL};
+  state_.cpu.x[2] = ToGuestAddr(words);
+  state_.cpu.x[10] = state_.cpu.x[2];
+  static const uint32_t load[] = {
+      MovzX(20, 0x1111), MovzX(21, 0x2222), MovzX(22, 0x3333),
+      MovzX(23, 0x4444), MovzX(24, 0x5555), MovzX(25, 0x6666),
+      0xaa0a03ea,  // MOV X10, X10
+      LdxpX(0, 1, 2),
+  };
+  ASSERT_TRUE(Run(load, ToGuestAddr(load) + sizeof(load)));
+  EXPECT_EQ(state_.cpu.x[0], 0x123456789abcdef0ULL);
+  EXPECT_EQ(state_.cpu.x[1], 0xfedcba9876543210ULL);
+  EXPECT_EQ(state_.cpu.reservation_address, ToGuestAddr(words));
+  EXPECT_EQ(static_cast<uint64_t>(state_.cpu.reservation_value), words[0]);
+  EXPECT_EQ(static_cast<uint64_t>(state_.cpu.reservation_value >> 64), words[1]);
+  static const uint32_t store[] = {StxpX(3, 24, 25, 2)};
+  ASSERT_TRUE(Run(store, ToGuestAddr(store) + sizeof(store)));
+  EXPECT_EQ(state_.cpu.x[3], 0u);
+  EXPECT_EQ(words[0], 0x5555u);
+  EXPECT_EQ(words[1], 0x6666u);
+  EXPECT_EQ(state_.cpu.x[10], ToGuestAddr(words));
+  EXPECT_EQ(state_.cpu.reservation_address, 0u);
+}
+
 // LDXP then STXP with no intervening write: the LL/SC round-trip succeeds
 // (Rs = 0) and stores the new 32-bit pair.
 TEST_F(Arm64LiteTranslateRegionTest, StxpSuccessRoundTripW) {
