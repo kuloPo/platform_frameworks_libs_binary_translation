@@ -132,6 +132,63 @@ adb uninstall com.berberis.jnitests
 
 ## Debugging
 
+### Warning and Debug logging
+
+Berberis Warning and Debug logcat messages are disabled by default at compile
+time. The switches are in `base/include/berberis/base/logging.h`:
+
+```cpp
+#define BERBERIS_ENABLE_LOGW 0
+#define BERBERIS_ENABLE_LOGD 0
+```
+
+Change either value to `1` to enable that level. The switches are independent;
+set both to `1` to enable both Warning and Debug. They can also be defined with
+compiler flags, provided the same values are used for all Berberis modules.
+
+| Macro | When to enable |
+| --- | --- |
+| `BERBERIS_ENABLE_LOGW` | Investigate suspicious proxy parameters, including `BAD proxy PRE-EXTRACT`. A warning is a diagnostic hint, not proof that an opaque handle or API call is invalid. |
+| `BERBERIS_ENABLE_LOGD` | Investigate JIT/interpreter fallback, translation and dispatch activity, library loading, namespace setup, APK library extraction, or Qt plugin discovery. Debug also includes failure details from these paths. |
+
+The switches cover `ALOGW`, `ALOGD`, and the logcat output of `TRACE_AND_ALOGW`,
+`TRACE_AND_ALOGD`, and `DIGITALIS_LOG`. Their original logcat severity and trigger
+conditions are preserved. Disabled logcat branches do not evaluate their log
+arguments, access `errno`, or format or submit a logcat record. Info, Error,
+Fatal, and crash reporting keep their existing behavior.
+
+After changing the macros, rebuild Berberis and its proxy libraries and deploy
+the rebuilt libraries or system image. For a complete image build, run `m` in
+an AOSP shell with the desired product selected, then use the project's image
+packaging and deployment procedure. Restart the emulator with the updated image
+or restart affected processes after updating libraries. Merely restarting an app
+with the old binaries does not change the logging configuration.
+
+Capture the enabled diagnostics with:
+
+```sh
+adb logcat "berberis:W" "*:S"  # Warning and higher priorities.
+adb logcat "berberis:D" "*:S"  # Debug and higher priorities.
+```
+
+These logcat filters only select output; they cannot enable logs excluded at
+compile time. Android's separate logcat priority settings can still filter
+messages that are compiled in. There is no Berberis runtime property or
+environment variable for these two switches.
+
+After collecting a short reproduction, restore both macros to `0`, rebuild,
+and redeploy. Debug and Warning output can be frequent and affect timing, CPU
+usage, and logcat retention. Keep both disabled for normal use and performance
+measurements, and use the same logging configuration when comparing performance.
+
+Explicit tracing through `berberis.tracing` / `BERBERIS_TRACING` is independent.
+`DIGITALIS_LOG` expands to `TRACE_AND_ALOGD`, so it also writes to an enabled
+trace destination even when `BERBERIS_ENABLE_LOGD` is `0`. Both destinations are
+disabled by default. Leave tracing disabled as well when measuring normal
+performance. When both destinations are enabled, arguments are evaluated once
+per destination; avoid arguments with side effects and cache consuming lookups
+such as `DlError()` before passing them to a combined logging macro.
+
 ### Crash Reporting for Guest State
 
 When native code crashes a basic crash dump is written to `logcat` and a more detailed tombstone file is written to `/data/tombstones`. The tombstone file contains extra data about the crashed process. In particular, it contains stack traces for all the host threads and guest threads in the crashing process (not just the thread that caught the signal), a full memory map, and a list of all open file descriptors.

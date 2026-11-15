@@ -23,10 +23,23 @@
 
 #include "berberis/base/scoped_errno.h"
 
+// Set to 1 to compile in Warning or Debug diagnostics.
+#ifndef BERBERIS_ENABLE_LOGW
+#define BERBERIS_ENABLE_LOGW 0
+#endif
+
+#ifndef BERBERIS_ENABLE_LOGD
+#define BERBERIS_ENABLE_LOGD 0
+#endif
+
 // We must save errno and restore it when we are doing logging (b/27992399).
+// Disabled levels do not evaluate log arguments or access errno.
 #undef LOG_PRI
-#define LOG_PRI(priority, tag, ...) \
-  (::berberis::ScopedErrno(), android_printLog(priority, tag, __VA_ARGS__))
+#define LOG_PRI(priority, tag, ...)                                                \
+  ((((priority) != ANDROID_LOG_WARN || BERBERIS_ENABLE_LOGW) &&                    \
+    ((priority) != ANDROID_LOG_DEBUG || BERBERIS_ENABLE_LOGD))                     \
+       ? (::berberis::ScopedErrno(), android_printLog(priority, tag, __VA_ARGS__)) \
+       : 0)
 
 #undef LOG_TAG
 #define LOG_TAG "berberis"

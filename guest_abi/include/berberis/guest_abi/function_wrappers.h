@@ -120,7 +120,7 @@ class TrampolineFuncGenerator<Res(Args...), kCallingConventionsVariant> {
       if (addr != 0 && addr < 0x10000) {
         Dl_info dli{};
         dladdr(host_func, &dli);
-        TRACE_AND_ALOGE("BAD proxy: extracted=%p raw_x0=0x%lx func=%s(%p) pc=0x%lx lr=0x%lx",
+        TRACE_AND_ALOGW("BAD proxy: extracted=%p raw_x0=0x%lx func=%s(%p) pc=0x%lx lr=0x%lx",
             (void*)addr, (unsigned long)state->cpu.x[0],
             dli.dli_sname ? dli.dli_sname : "??", host_func,
             (unsigned long)state->cpu.insn_addr, (unsigned long)state->cpu.x[30]);
@@ -138,10 +138,10 @@ class TrampolineFuncGenerator<Res(Args...), kCallingConventionsVariant> {
       if constexpr (std::is_pointer_v<std::tuple_element_t<0, std::tuple<Args...>>>) {
         auto raw_x0 = state->cpu.x[0];
         if (raw_x0 != 0 && raw_x0 < 0x10000) {
-          TRACE_AND_ALOGE("BAD proxy PRE-EXTRACT: raw_x0=0x%lx func=%p pc=0x%lx lr=0x%lx",
+          TRACE_AND_ALOGW("BAD proxy PRE-EXTRACT: raw_x0=0x%lx func=%p pc=0x%lx lr=0x%lx",
               (unsigned long)raw_x0, reinterpret_cast<void*>(func),
               (unsigned long)state->cpu.insn_addr, (unsigned long)state->cpu.x[30]);
-          TRACE_AND_ALOGE("  x0=0x%lx x1=0x%lx x2=0x%lx x3=0x%lx x8=0x%lx x29=0x%lx",
+          TRACE_AND_ALOGW("  x0=0x%lx x1=0x%lx x2=0x%lx x3=0x%lx x8=0x%lx x29=0x%lx",
               (unsigned long)state->cpu.x[0], (unsigned long)state->cpu.x[1],
               (unsigned long)state->cpu.x[2], (unsigned long)state->cpu.x[3],
               (unsigned long)state->cpu.x[8], (unsigned long)state->cpu.x[29]);

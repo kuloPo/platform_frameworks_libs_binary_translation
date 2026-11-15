@@ -102,6 +102,10 @@ class Tracing {
   TRACE(__VA_ARGS__);        \
   ALOGE(__VA_ARGS__)
 
+#define TRACE_AND_ALOGW(...) \
+  TRACE(__VA_ARGS__);        \
+  ALOGW(__VA_ARGS__)
+
 #define TRACE_AND_ALOGI(...) \
   TRACE(__VA_ARGS__);        \
   ALOGI(__VA_ARGS__)

@@ -16,8 +16,7 @@
 
 #include "arm64/digitalis_app_support.h"
 
-#include <android/log.h>
-#define DIGITALIS_LOG(...) __android_log_print(ANDROID_LOG_DEBUG, "berberis", __VA_ARGS__)
+#define DIGITALIS_LOG(...) TRACE_AND_ALOGD(__VA_ARGS__)
 
 #include <dirent.h>
 #include <fcntl.h>
@@ -33,6 +32,7 @@
 #include "ziparchive/zip_archive.h"
 
 #include "berberis/base/config_globals.h"
+#include "berberis/base/tracing.h"
 #include "berberis/guest_state/guest_addr.h"
 
 namespace berberis {

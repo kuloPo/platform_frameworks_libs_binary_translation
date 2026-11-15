@@ -31,8 +31,7 @@
 #include "procinfo/process_map.h"
 
 // region digitalis
-#include <android/log.h>
-#define DIGITALIS_LOG(...) __android_log_print(ANDROID_LOG_DEBUG, "berberis", __VA_ARGS__)
+#define DIGITALIS_LOG(...) TRACE_AND_ALOGD(__VA_ARGS__)
 
 #include <cstring>
 
