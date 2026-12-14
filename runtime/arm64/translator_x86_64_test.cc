@@ -140,8 +140,8 @@ TEST_F(Arm64RuntimeTranslator, HeavyOptimizeDeclinesSmallSupportedRegion) {
   EXPECT_FALSE(success);
 }
 
-// A region above the gear-up threshold that the heavy optimizer fully translates
-// installs a kHeavyOptimized entry.
+// The length policy promotes a long ADD chain. With one LEA per ADD, Lite
+// can keep the chain under the cost policy. Both must execute all 24 adds.
 TEST_F(Arm64RuntimeTranslator, HeavyOptimizeLargeSupportedRegion) {
   static const uint32_t code[] = {
       0x91000400, 0x91000400, 0x91000400, 0x91000400, 0x91000400,  // add x0, x0, #1
@@ -153,14 +153,28 @@ TEST_F(Arm64RuntimeTranslator, HeavyOptimizeLargeSupportedRegion) {
   };
   ScopedGuestExecRegion exec_region(ToGuestAddr(code), sizeof(code));
 
-  auto [success, host_code_piece, guest_size, kind] =
-      HeavyOptimizeAndInstallRegion(ToGuestAddr(code));
+  for (bool use_cost_model : {false, true}) {
+    SCOPED_TRACE(use_cost_model);
+    auto [success, host_code_piece, guest_size, kind] =
+        HeavyOptimizeAndInstallRegion(ToGuestAddr(code), use_cost_model);
+    ASSERT_TRUE(success);
+    ASSERT_NE(host_code_piece.code, kNullHostCodeAddr);
+    EXPECT_GT(host_code_piece.size, 0U);
+    EXPECT_EQ(guest_size, sizeof(code));
+    EXPECT_EQ(kind,
+              use_cost_model ? GuestCodeEntry::Kind::kLiteTranslated
+                             : GuestCodeEntry::Kind::kHeavyOptimized);
 
-  EXPECT_TRUE(success);
-  EXPECT_NE(host_code_piece.code, kNullHostCodeAddr);
-  EXPECT_GT(host_code_piece.size, 0U);
-  EXPECT_EQ(guest_size, sizeof(code));
-  EXPECT_EQ(kind, GuestCodeEntry::Kind::kHeavyOptimized);
+    ThreadState state{};
+    GuestAddr stop = ToGuestAddr(code) + sizeof(code);
+    TranslationCache::GetInstance()->InvalidateGuestRange(ToGuestAddr(code), stop + 4);
+    state.cpu.x[0] = 7;
+    state.cpu.x[30] = stop;
+    state.cpu.insn_addr = ToGuestAddr(code);
+    TestingRunGeneratedCode(&state, AsHostCode(host_code_piece.code), stop);
+    EXPECT_EQ(state.cpu.x[0], 31U);
+    EXPECT_EQ(state.cpu.insn_addr, stop);
+  }
 }
 
 // The cost model may promote a short region when dead guest writes disappear.
