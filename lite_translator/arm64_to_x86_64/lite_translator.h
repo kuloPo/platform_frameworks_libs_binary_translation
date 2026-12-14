@@ -20,6 +20,7 @@
 #include <array>
 #include <bitset>
 #include <cstdint>
+#include <optional>
 #include <tuple>
 #include <unordered_map>
 #include <vector>
@@ -94,18 +95,12 @@ class LiteTranslator {
           int32_t offset = offsetof(ThreadState, cpu.x[0]) + reg * 8;
           as_.Movq(mapped_reg, {.base = Assembler::rbp, .disp = offset});
         }
-        if (IsSlotUntagged(reg)) {
-          MarkUntagged(mapped_reg);
-        }
         return mapped_reg;
       }
     }
     Register result = AllocTempReg();
     int32_t offset = offsetof(ThreadState, cpu.x[0]) + reg * 8;
     as_.Movq(result, {.base = Assembler::rbp, .disp = offset});
-    if (IsSlotUntagged(reg)) {
-      MarkUntagged(result);
-    }
     return result;
   }
 
@@ -120,7 +115,6 @@ class LiteTranslator {
     // bail early if already in error state (e.g. from Undefined())
     if (!success()) return;
     if (TryRenameInto(reg, value)) {
-      SetSlotUntagged(reg, IsUntagged(value));
       return;
     }
     SetRegNoRename(reg, value);
@@ -130,11 +124,11 @@ class LiteTranslator {
     CHECK_LT(reg, std::size(ThreadState{}.cpu.x));
     // bail early if already in error state (e.g. from Undefined())
     if (!success()) return;
-    SetSlotUntagged(reg, IsUntagged(value));
     if (IsRegMappingEnabled()) {
       auto [mapped_reg, _] = GetMappedRegisterOrMap(reg);
       if (success()) {
         as_.Movq(mapped_reg, value);
+        known_addresses_[mapped_reg.GetPhysicalIndex()].reset();
         gp_maintainer_.NoticeModified(reg);
         return;
       }
@@ -145,24 +139,24 @@ class LiteTranslator {
     as_.Movq({.base = Assembler::rbp, .disp = offset}, value);
   }
 
-  // MOV Xd, Xm / MOV Wd, Wm (ORR Rd, ZR, Rm). One host move, straight into the
-  // destination's new home.
+  // ORR Rd, ZR, Rm with zero shift. A W write clears the upper half.
   void MoveRegister(uint8_t dst, uint8_t src, bool is_64bit) {
-    if (!success()) return;
     Register value = AllocTempReg();
-    if (!success()) return;
+    if (!success()) {
+      return;
+    }
     if (src == 31) {
       as_.Movl(value, int32_t{0});
     } else {
-      Register src_reg = GetReg(src);
-      if (!success()) return;
+      Register source = GetReg(src);
+      if (!success()) {
+        return;
+      }
       if (is_64bit) {
-        as_.Movq(value, src_reg);
-        if (IsUntagged(src_reg)) {
-          MarkUntagged(value);
-        }
+        as_.Movq(value, source);
+        TrackAddress(value, source, 0);
       } else {
-        as_.Movl(value, src_reg);  // zero-extends
+        as_.Movl(value, source);
       }
     }
     SetReg(dst, value);
@@ -173,6 +167,7 @@ class LiteTranslator {
   // instead of reloading and rewriting ThreadState.cpu.sp for every access.
   // Every region exit goes through StoreMappedRegs (or a snapshot of it), so
   // cpu.sp is always current whenever anything outside the region reads it.
+  // SP can carry a tag. Keep the full value until a memory access applies TBI.
   Register GetSp() {
     if (!success()) return no_register;
     if (IsRegMappingEnabled()) {
@@ -183,13 +178,11 @@ class LiteTranslator {
         if (is_new_mapping) {
           as_.Movq(mapped_reg, {.base = Assembler::rbp, .disp = GuestSlotOffset(kSpSlot)});
         }
-        MarkUntagged(mapped_reg);
         return mapped_reg;
       }
     }
     Register result = AllocTempReg();
     as_.Movq(result, {.base = Assembler::rbp, .disp = GuestSlotOffset(kSpSlot)});
-    MarkUntagged(result);
     return result;
   }
 
@@ -207,6 +200,7 @@ class LiteTranslator {
       auto [mapped_reg, _] = GetMappedRegisterOrMap(kSpSlot);
       if (success()) {
         as_.Movq(mapped_reg, value);
+        known_addresses_[mapped_reg.GetPhysicalIndex()].reset();
         gp_maintainer_.NoticeModified(kSpSlot);
         return;
       }
@@ -393,12 +387,6 @@ class LiteTranslator {
   void FreeTempRegs() {
     gp_allocator_.FreeTemps();
     simd_allocator_.FreeTemps();
-    // Temps die at the end of the instruction; only the SP's permanent host
-    // register stays known-untagged.
-    untagged_regs_ = 0;
-    if (IsRegMappingEnabled() && gp_maintainer_.IsMapped(kSpSlot)) {
-      MarkUntagged(gp_maintainer_.GetMapped(kSpSlot));
-    }
   }
 
   // In-region self-loops (LiteTranslateParams::allow_in_region_loops).
@@ -448,6 +436,7 @@ class LiteTranslator {
       return {gp_maintainer_.GetMapped(reg), false};
     }
     if (auto alloc_result = gp_allocator_.Alloc()) {
+      known_addresses_[alloc_result->GetPhysicalIndex()].reset();
       gp_maintainer_.Map(reg, alloc_result.value());
       if (loop_head_ != nullptr) {
         mapped_after_loop_head_ = true;
@@ -458,29 +447,19 @@ class LiteTranslator {
     return {Assembler::no_register, false};
   }
 
-  // Host registers known to hold an untagged guest address (SP, or SP plus
-  // an offset computed in the current instruction). Loads and stores through
-  // them skip the TBI mask: Linux never hands out a tagged stack pointer, and
-  // stack tagging schemes (HWASan, MTE stack) tag pointers *to* stack slots,
-  // never SP itself.
-  void MarkUntagged(Register reg) { untagged_regs_ |= 1u << reg.GetPhysicalIndex(); }
-  // Per guest register: the value it holds is a known-untagged address (e.g.
-  // produced by ADRP/ADR, possibly plus an offset). Cleared by any other write.
-  bool IsSlotUntagged(unsigned slot) const { return (untagged_slots_ >> slot) & 1; }
-  void SetSlotUntagged(unsigned slot, bool untagged) {
-    if (untagged) {
-      untagged_slots_ |= 1u << slot;
-    } else {
-      untagged_slots_ &= ~(1u << slot);
+  // Track exact PC-relative values so a carry or borrow into the top byte
+  // cannot turn a tagged address into a candidate for mask elimination.
+  void TrackAddress(Register dst, Register src, int32_t offset) {
+    if (success()) {
+      if (auto address = known_addresses_[src.GetPhysicalIndex()]) {
+        known_addresses_[dst.GetPhysicalIndex()] = *address + offset;
+      }
     }
-  }
-  bool IsUntagged(Register reg) const {
-    Register r = reg;
-    return (untagged_regs_ >> r.GetPhysicalIndex()) & 1;
   }
 
   Register AllocTempReg() {
     if (auto reg_option = gp_allocator_.AllocTemp()) {
+      known_addresses_[reg_option->GetPhysicalIndex()].reset();
       return reg_option.value();
     }
     success_ = false;
@@ -894,6 +873,8 @@ class LiteTranslator {
   };
 
   GpRegAllocator gp_allocator_;
+  // Indexed by x86-64 GPR number. Unknown on allocation and on copied writes.
+  std::array<std::optional<GuestAddr>, 16> known_addresses_{};
   RegisterFileMaintainer<Register, kNumMappedSlots> gp_maintainer_;
   Allocator<SimdRegister> simd_allocator_;
   const LiteTranslateParams params_;
@@ -906,8 +887,6 @@ class LiteTranslator {
   Assembler::Label* loop_head_ = nullptr;
   bool mapped_after_loop_head_ = false;
   bool saw_self_back_edge_ = false;
-  uint32_t untagged_regs_ = 0;
-  uint32_t untagged_slots_ = 0;
   std::vector<DeferredExit> deferred_exits_;
 };
 

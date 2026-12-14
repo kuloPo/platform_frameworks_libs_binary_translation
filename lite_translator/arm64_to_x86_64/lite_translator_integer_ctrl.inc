@@ -41,8 +41,8 @@
       } else {
         as_.Leal(res, {.base = src, .disp = disp});
       }
-      if (is_64bit && IsUntagged(src)) {
-        MarkUntagged(res);  // e.g. `add x29, sp, #16` / `sub sp, sp, #32`
+      if (is_64bit) {
+        TrackAddress(res, src, disp);
       }
       return res;
     }
@@ -171,8 +171,9 @@
       target = pc + offset;
     }
     as_.Movq(res, target);
-    // A PC-relative address points into a mapped guest image: never tagged.
-    MarkUntagged(res);
+    if (success()) {
+      known_addresses_[res.GetPhysicalIndex()] = target;
+    }
     return res;
   }
 
@@ -476,13 +477,14 @@
         [&](const Assembler::Label& l) { as_.Jcc(not_taken_cc, l); });
   }
 
-  // ARM64 TBI (Top Byte Ignore): mask the top 8 bits of an
-  // address register before using it in a host x86 load/store. ARM64 ignores
-  // the top byte of pointers in load/store; x86 doesn't, so we must clear it
-  // ourselves. Returns a temp register holding (base & 0x00FFFFFFFFFFFFFF).
+  // Clear the top byte for ARM64 Top Byte Ignore before a host memory access.
+  // The result can alias the input register, so callers must treat it as read-only.
   Register ApplyTbi(Register base) {
-    if (IsUntagged(base)) {
-      return base;
+    if (success() && loop_head_ == nullptr) {
+      auto address = known_addresses_[base.GetPhysicalIndex()];
+      if (address && (*address >> 56) == 0) {
+        return base;
+      }
     }
     Register tbi = AllocTempReg();
     as_.Movq(tbi, base);
@@ -578,9 +580,7 @@
   Register AddImm(Register base, int32_t offset) {
     Register result = AllocTempReg();
     as_.Leaq(result, {.base = base, .disp = offset});
-    if (IsUntagged(base)) {
-      MarkUntagged(result);
-    }
+    TrackAddress(result, base, offset);
     return result;
   }
 
