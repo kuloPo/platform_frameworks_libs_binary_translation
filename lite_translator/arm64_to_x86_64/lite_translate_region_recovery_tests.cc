@@ -153,6 +153,24 @@ TEST_F(Arm64LiteRecoveryTest, LoadThroughTaggedStackPointerOffsetBeforeStackStor
   EXPECT_EQ(words[0], 456u);
 }
 
+TEST_F(Arm64LiteRecoveryTest, FaultingExclusivePairPreservesRenamedState) {
+  static const uint32_t code[] = {
+      0xd2800164,  // mov x4, #11
+      0xd28002c5,  // mov x5, #22
+      0xc87f0801,  // ldxp x1, x2, [x0]
+  };
+  HostCode host_code = Translate(code);
+  state_.cpu.x[0] = kFaultingAddr;
+  state_.cpu.x[1] = 101;
+  state_.cpu.x[2] = 102;
+  RunUntil(host_code, ToGuestAddr(&code[2]));
+  ASSERT_NE(g_recovery_rip, 0u);
+  EXPECT_EQ(state_.cpu.x[1], 101u);
+  EXPECT_EQ(state_.cpu.x[2], 102u);
+  EXPECT_EQ(state_.cpu.x[4], 11u);
+  EXPECT_EQ(state_.cpu.x[5], 22u);
+}
+
 TEST_F(Arm64LiteRecoveryTest, FaultBeforeSecondWriteUsesEarlierRegisterHome) {
   static const uint32_t code[] = {kAddX1X1Imm1, kLdrX2X0, kAddX1X1Imm1};
   HostCode host_code = Translate(code);

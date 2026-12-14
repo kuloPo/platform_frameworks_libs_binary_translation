@@ -23,7 +23,7 @@
 //   FpDataProc1, EmitArmFpMinMax, FpDataProc2, FpCompare, FpConditionalCompare,
 //   BuildUnsignedEstimateTable, UnsignedEstimateTable
 
-  void FpDataProc1(const Decoder::FpDataProc1Args& args) {
+  void FpDataProc1Lowering(const Decoder::FpDataProc1Args& args) {
     // JIT path for FP one-source ops across FP16/FP32/FP64.
     //
     //   FMOV          : direct copy (no F16C).
@@ -140,11 +140,11 @@
         Register tmp = AllocTempReg();
         // bits-of-copysign(0.5_fp32, src_fp16): sign of FP16 src shifted to
         // FP32 sign-bit position, OR'd with the FP32 mantissa/exponent bits
-        // of +0.5 (0x3F000000).
+        // of pred(0.5) (0x3EFFFFFF).
         as_.Movzxwl(tmp, {.base = Assembler::rbp, .disp = src_offset});
         as_.Andl(tmp, int32_t{0x00008000});
         as_.Shll(tmp, int8_t{16});
-        as_.Orl(tmp, int32_t{0x3F000000});
+        as_.Orl(tmp, int32_t{0x3EFFFFFF});  // the float below 0.5 (see FRINTA FP32 below)
         as_.Movd(xmm_half, tmp);
         as_.Pxor(xmm_val, xmm_val);
         as_.Pinsrw(xmm_val, {.base = Assembler::rbp, .disp = src_offset},
@@ -332,16 +332,17 @@
         // FP64: high 32 bits hold sign+exp; low 32 of 0.5_fp64 are zero.
         as_.Movl(tmp, {.base = Assembler::rbp, .disp = src_offset + 4});
         as_.Andl(tmp, static_cast<int32_t>(0x80000000));  // sign bit only
-        as_.Orl(tmp, int32_t{0x3FE00000});                 // |= high32(0.5d)
-        as_.Pxor(xmm_half, xmm_half);
-        as_.Pinsrd(xmm_half, tmp, int8_t{1});              // copysign(0.5d, src)
+        as_.Orl(tmp, int32_t{0x3FDFFFFF});                 // |= high32(pred(0.5d))
+        as_.Pcmpeqd(xmm_half, xmm_half);                   // low32(pred(0.5d)) = ~0
+        as_.Pinsrd(xmm_half, tmp, int8_t{1});              // copysign(pred(0.5d), src)
         as_.Addsd(xmm_val, xmm_half);
       } else {
         // FP32: one word holds sign+exp+mantissa.
         as_.Movl(tmp, {.base = Assembler::rbp, .disp = src_offset});
         as_.Andl(tmp, static_cast<int32_t>(0x80000000));  // sign bit only
-        as_.Orl(tmp, int32_t{0x3F000000});                 // |= bits of +0.5
-        as_.Movd(xmm_half, tmp);                           // copysign(0.5, src)
+        // Adding the float just below 0.5 (adding 0.5 itself would round 0.49999997 up to 1).
+        as_.Orl(tmp, int32_t{0x3EFFFFFF});                 // |= bits of pred(0.5)
+        as_.Movd(xmm_half, tmp);                           // copysign(pred(0.5), src)
         as_.Addss(xmm_val, xmm_half);
       }
       as_.Bind(skip_add);
@@ -570,7 +571,7 @@
   // mantissa fully covers a single-rounding narrowing from any FP16 op result.
   // RNE matches the ARM default rounding mode (FPCR.RMode=0, ties-to-even).
   // F16C is part of the IvyBridge+ baseline; bail to interpreter if absent.
-  void FpDataProc2(const Decoder::FpDataProc2Args& args) {
+  void FpDataProc2Lowering(const Decoder::FpDataProc2Args& args) {
     // Only handle single (ftype=00), double (ftype=01), and half (ftype=11).
     if (args.ftype == 0b10) { Undefined(); return; }
     if (args.ftype == 0b11 && !host_platform::kHasF16C) { success_ = false; return; }

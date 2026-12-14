@@ -17,6 +17,13 @@
 #include <linux/unistd.h>
 #include <sched.h>
 #include <semaphore.h>
+// region digitalis
+#if defined(__GLIBC__)
+#include <pthread.h>
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
+// endregion
 
 #include <cstring>  // strerror
 
@@ -57,6 +64,14 @@ struct GuestThreadCloneInfo {
   GuestThread* thread;
   HostSigset mask;
   sem_t sem;
+  // region digitalis
+#if defined(__GLIBC__)
+  int flags;
+  GuestAddr parent_tid;
+  GuestAddr child_tid;
+  pid_t tid;
+#endif
+  // endregion
 };
 
 void SemPostOrDie(sem_t* sem) {
@@ -143,6 +158,31 @@ void ReleaseVforkChild(pid_t pid, uint64_t serial) {
   TRACE("guest vfork child %d released", pid);
   GuestThread::Destroy(thread);
 }
+
+#if defined(__GLIBC__)
+// glibc keeps per-thread state (errno, the malloc tcache, lock owners) behind the thread pointer,
+// so a thread made by a raw clone(), which keeps its parent's thread pointer, shares all of it
+// with the parent. Start the host thread with pthread_create instead and do what the guest's tid
+// clone flags ask for here.
+void* RunClonedGuestThreadOnPthread(void* arg) {
+  GuestThreadCloneInfo* info = static_cast<GuestThreadCloneInfo*>(arg);
+  pid_t tid = GettidSyscall();
+  info->tid = tid;
+  if (info->flags & CLONE_PARENT_SETTID) {
+    *ToHostAddr<pid_t>(info->parent_tid) = tid;
+  }
+  if (info->flags & CLONE_CHILD_SETTID) {
+    *ToHostAddr<pid_t>(info->child_tid) = tid;
+  }
+  if (info->flags & CLONE_CHILD_CLEARTID) {
+    // The kernel clears and futex-wakes the guest's word at thread exit. glibc then never sees
+    // its own tid cleared, so this thread's pthread stack is not reused.
+    syscall(SYS_set_tid_address, ToHostAddr<pid_t>(info->child_tid));
+  }
+  RunClonedGuestThread(info);
+  return nullptr;
+}
+#endif
 // endregion
 
 }  // namespace
@@ -229,6 +269,27 @@ pid_t CloneGuestThread(GuestThread* thread,
     // region digitalis
     // Once clone returns, info.thread may already be destroyed.
     uint64_t child_serial = info.thread->GetSerial();
+#if defined(__GLIBC__)
+    // Only real threads: a CLONE_VM child without CLONE_THREAD (vfork, posix_spawn) is a separate
+    // process the guest waits for, and keeps the raw clone.
+    const bool on_pthread = (flags & CLONE_THREAD) != 0;
+    if (on_pthread) {
+      info.flags = flags;
+      info.parent_tid = parent_tid;
+      info.child_tid = child_tid;
+      pthread_attr_t attr;
+      pthread_attr_init(&attr);
+      pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+      pthread_attr_setstacksize(&attr, 8 << 20);
+      pthread_t host_thread;
+      error = pthread_create(&host_thread, &attr, RunClonedGuestThreadOnPthread, &info);
+      pthread_attr_destroy(&attr);
+      if (error != 0) {
+        errno = error;
+      }
+      pid = error == 0 ? 0 : -1;
+    } else
+#endif
     // endregion
     pid = clone(RunClonedGuestThread,
                 info.thread->GetHostStackTop(),
@@ -245,6 +306,13 @@ pid_t CloneGuestThread(GuestThread* thread,
       }
       // endregion
     }
+    // region digitalis
+#if defined(__GLIBC__)
+    if (on_pthread && pid != -1) {
+      pid = info.tid;
+    }
+#endif
+    // endregion
   }
 
   if (pid == -1) {

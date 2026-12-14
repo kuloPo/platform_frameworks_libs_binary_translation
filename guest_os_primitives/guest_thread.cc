@@ -17,6 +17,14 @@
 #include "berberis/guest_os_primitives/guest_thread.h"
 
 #include <sys/mman.h>  // mprotect
+// region digitalis
+#include <pthread.h>
+#include <sys/syscall.h>  // __NR_tgkill
+#include <unistd.h>       // getpid, syscall
+#include <cerrno>
+#include <iterator>  // std::next
+#include <mutex>
+// endregion
 
 // region digitalis
 #include <atomic>
@@ -25,10 +33,19 @@
 #if defined(__BIONIC__)
 #include "private/bionic_constants.h"
 #include "private/bionic_tls.h"
+// region digitalis
+#include "bionic/pthread_internal.h"  // pthread_internal_t
+#include "berberis/base/gettid.h"
+// endregion
 #endif
 
 #include "berberis/base/checks.h"
 #include "berberis/base/config_globals.h"
+// region digitalis
+#include "berberis/base/forever_alloc.h"
+#include "berberis/base/forever_map.h"
+#include "berberis/guest_os_primitives/guest_thread_manager.h"  // ToHostPthread
+// endregion
 #include "berberis/base/mmap.h"
 #include "berberis/base/tracing.h"
 #include "berberis/guest_state/guest_addr.h"  // ToGuestAddr
@@ -159,6 +176,133 @@ GuestThread* GuestThread::CreatePthread(void* stack, size_t stack_size, size_t g
   return thread;
 }
 
+// region digitalis
+#if defined(__BIONIC__)
+namespace {
+
+// With glibc-host-thread-id-handoff the guest's pthread_t is the record of
+// GuestThread::GetGlibcHostPthreadRecord(), not the host's pthread_t; the libc trampolines hand the
+// host its own (ToHostPthread). Like a host pthread_t, the record of a joinable guest pthread stays
+// valid after the thread exits, until the guest joins or detaches it.
+// A record that GetGlibcHostPthreadRecord mapped belongs to the host thread, as bionic's
+// pthread_internal_t does, not to one GuestThread: a host thread gets a new GuestThread whenever it
+// runs guest code again after a detach (signal handler, pthread key destructor), and its
+// pthread_self() must stay the same (Boehm GC looks threads up by it). So such a record stays
+// parked after its GuestThread goes and goes itself only once the host thread is gone.
+struct GlibcHostPthread {
+  pthread_t host;
+  bool own;       // GetGlibcHostPthreadRecord mapped the record
+  bool exited;    // no GuestThread uses the record
+  bool released;  // joined, detached, or not created joinable by the guest
+};
+
+using GlibcHostPthreadMap = ForeverMap<void*, GlibcHostPthread>;
+
+std::mutex g_glibc_host_pthreads_mutex;
+
+GlibcHostPthreadMap& GlibcHostPthreads() {
+  static auto* g_glibc_host_pthreads = NewForever<GlibcHostPthreadMap>();
+  return *g_glibc_host_pthreads;
+}
+
+// The bionic_tls of a record GetGlibcHostPthreadRecord maps, with its libgen_buffers right behind it,
+// as bionic's __allocate_temp_bionic_tls lays them out: the guest's dirname() and basename() write
+// to libgen_buffers_ptr.
+size_t GlibcHostBionicTlsSize() {
+  return AlignUpPageSize(sizeof(bionic_tls) + sizeof(libgen_buffers));
+}
+
+// May run in a signal handler (AttachCurrentThread), so keep errno.
+bool HostThreadGone(const pthread_internal_t* record) {
+  const int32_t saved_errno = errno;
+  bool gone = syscall(__NR_tgkill, getpid(), record->tid, 0) == -1 && errno == ESRCH;
+  errno = saved_errno;
+  return gone;
+}
+
+// Caller holds g_glibc_host_pthreads_mutex. Returns the next entry.
+GlibcHostPthreadMap::iterator EraseIfUnused(GlibcHostPthreadMap::iterator it) {
+  if (!it->second.exited || !it->second.released) {
+    return std::next(it);
+  }
+  if (it->second.own) {
+    auto* record = static_cast<pthread_internal_t*>(it->first);
+    if (!HostThreadGone(record)) {
+      return std::next(it);
+    }
+    MunmapOrDie(record->bionic_tls, GlibcHostBionicTlsSize());
+    MunmapOrDie(record, AlignUpPageSize(sizeof(pthread_internal_t)));
+  }
+  return GlibcHostPthreads().erase(it);
+}
+
+void AddGlibcHostPthread(void* record, pthread_t host, bool own, bool joinable) {
+  std::lock_guard<std::mutex> lock(g_glibc_host_pthreads_mutex);
+  if (own) {
+    // Free the parked records of host threads that are gone.
+    for (auto it = GlibcHostPthreads().begin(); it != GlibcHostPthreads().end();) {
+      it = EraseIfUnused(it);
+    }
+  }
+  GlibcHostPthreads()[record] = {host, own, false, !joinable};
+}
+
+// The record that the current host thread had in an earlier GuestThread, if any.
+void* TakeParkedGlibcHostPthread() {
+  pthread_t self = pthread_self();
+  pid_t tid = GettidSyscall();
+  std::lock_guard<std::mutex> lock(g_glibc_host_pthreads_mutex);
+  for (auto& [record, entry] : GlibcHostPthreads()) {
+    if (entry.own && entry.exited && pthread_equal(entry.host, self) &&
+        static_cast<pthread_internal_t*>(record)->tid == tid) {
+      entry.exited = false;
+      return record;
+    }
+  }
+  return nullptr;
+}
+
+void GlibcHostPthreadExited(void* record) {
+  std::lock_guard<std::mutex> lock(g_glibc_host_pthreads_mutex);
+  auto it = GlibcHostPthreads().find(record);
+  if (it != GlibcHostPthreads().end()) {
+    it->second.exited = true;
+    EraseIfUnused(it);
+  }
+}
+
+}  // namespace
+#endif  // defined(__BIONIC__)
+
+pthread_t ToHostPthread(pthread_t guest_thread) {
+#if defined(__BIONIC__)
+  if (IsConfigFlagSet(kGlibcHostThreadIdHandoff)) {
+    std::lock_guard<std::mutex> lock(g_glibc_host_pthreads_mutex);
+    auto it = GlibcHostPthreads().find(reinterpret_cast<void*>(guest_thread));
+    if (it != GlibcHostPthreads().end()) {
+      return it->second.host;
+    }
+  }
+#endif
+  return guest_thread;
+}
+
+void ReleaseGuestPthread(pthread_t guest_thread) {
+#if defined(__BIONIC__)
+  if (IsConfigFlagSet(kGlibcHostThreadIdHandoff)) {
+    std::lock_guard<std::mutex> lock(g_glibc_host_pthreads_mutex);
+    auto it = GlibcHostPthreads().find(reinterpret_cast<void*>(guest_thread));
+    if (it != GlibcHostPthreads().end()) {
+      it->second.released = true;
+      EraseIfUnused(it);
+    }
+  }
+#else
+  (void)guest_thread;
+#endif
+}
+// endregion
+
 // static
 GuestThread* GuestThread::CreateForTest(ThreadState* state) {
   void* thread_storage = Mmap(kGuestThreadPageAlignedSize);
@@ -193,6 +337,20 @@ void GuestThread::Destroy(GuestThread* thread) {
   if (thread->scs_region_ != nullptr) {
     MunmapOrDie(thread->scs_region_, SCS_GUARD_REGION_SIZE);
   }
+  // region digitalis
+  // InitStaticTls left this thread's state in TLS_SLOT_NATIVE_BRIDGE_GUEST_STATE. A later GuestThread
+  // of the same host thread (e.g. one attached for a signal handler or a pthread key destructor)
+  // must not take that freed state for a record the host seeded.
+  if (IsConfigFlagSet(kGlibcHostThreadIdHandoff) && thread->state_ != nullptr) {
+    void*& slot = GetTls()[TLS_SLOT_NATIVE_BRIDGE_GUEST_STATE];
+    if (slot == GetThreadStateStorage(*thread->state_)) {
+      slot = nullptr;
+    }
+  }
+  if (thread->host_pthread_record_ != nullptr) {
+    GlibcHostPthreadExited(thread->host_pthread_record_);
+  }
+  // endregion
 #endif  // defined(__BIONIC__)
   if (thread->state_) {
     DestroyThreadState(thread->state_);
@@ -368,18 +526,24 @@ void GuestThread::InitStaticTls() {
   memcpy(static_tls_, g_static_tls_config.init_img, g_static_tls_config.size);
   void** tls =
       reinterpret_cast<void**>(reinterpret_cast<char*>(static_tls_) + g_static_tls_config.tpoff);
+  tls[g_static_tls_config.tls_slot_thread_id] = GetTls()[TLS_SLOT_THREAD_ID];
+  tls[g_static_tls_config.tls_slot_bionic_tls] = GetTls()[TLS_SLOT_BIONIC_TLS];
   // region digitalis
   // On a glibc host running the translator under a bionic compatibility layer,
   // TLS_SLOT_THREAD_ID (%fs+0x08) is glibc's DTV pointer rather than a
   // pthread_internal_t*. Such a host seeds a synthetic bionic pthread record in
   // TLS_SLOT_NATIVE_BRIDGE_GUEST_STATE; take the thread id from there and let
   // the store below replace it with the live GuestThread pointer.
-  const size_t host_thread_id_slot = IsConfigFlagSet(kGlibcHostThreadIdHandoff)
-                                         ? TLS_SLOT_NATIVE_BRIDGE_GUEST_STATE
-                                         : TLS_SLOT_THREAD_ID;
-  tls[g_static_tls_config.tls_slot_thread_id] = GetTls()[host_thread_id_slot];
+  // The record's bionic_tls replaces the host's TLS_SLOT_BIONIC_TLS (%fs+0x48), which on glibc is
+  // not a bionic_tls either (feature_1, CET).
+  if (IsConfigFlagSet(kGlibcHostThreadIdHandoff)) {
+    auto* record = static_cast<pthread_internal_t*>(GetGlibcHostPthreadRecord());
+    tls[g_static_tls_config.tls_slot_thread_id] = record;
+    if (record->bionic_tls != nullptr) {
+      tls[g_static_tls_config.tls_slot_bionic_tls] = record->bionic_tls;
+    }
+  }
   // endregion
-  tls[g_static_tls_config.tls_slot_bionic_tls] = GetTls()[TLS_SLOT_BIONIC_TLS];
   GetTls()[TLS_SLOT_NATIVE_BRIDGE_GUEST_STATE] = GetThreadStateStorage(*state_);
   SetTlsAddr(*state_, ToGuestAddr(tls));
 #else
@@ -388,6 +552,38 @@ void GuestThread::InitStaticTls() {
   SetTlsAddr(*state_, GettidSyscall());
 #endif
 }
+
+// region digitalis
+void* GuestThread::GetGlibcHostPthreadRecord() {
+#if defined(__BIONIC__)
+  // InitStaticTls replaces the slot with the thread state, so keep the record here.
+  if (host_pthread_record_ == nullptr) {
+    void* record = GetTls()[TLS_SLOT_NATIVE_BRIDGE_GUEST_STATE];
+    own_host_pthread_record_ = record == nullptr;
+    if (!own_host_pthread_record_) {
+      AddGlibcHostPthread(record, pthread_self(), false, joinable_guest_pthread_);
+    } else {
+      record = TakeParkedGlibcHostPthread();
+      if (record == nullptr) {
+        auto* new_record = static_cast<pthread_internal_t*>(
+            MmapOrDie(AlignUpPageSize(sizeof(pthread_internal_t))));
+        new_record->tid = GettidSyscall();
+        auto* tls = static_cast<bionic_tls*>(MmapOrDie(GlibcHostBionicTlsSize()));
+        tls->libgen_buffers_ptr =
+            reinterpret_cast<libgen_buffers*>(reinterpret_cast<char*>(tls) + sizeof(bionic_tls));
+        new_record->bionic_tls = tls;
+        record = new_record;
+        AddGlibcHostPthread(record, pthread_self(), true, joinable_guest_pthread_);
+      }
+    }
+    host_pthread_record_ = record;
+  }
+  return host_pthread_record_;
+#else
+  return nullptr;
+#endif
+}
+// endregion
 
 void GuestThread::ConfigStaticTls(const NativeBridgeStaticTlsConfig* config) {
   // This function is called during Bionic linker initialization, before any

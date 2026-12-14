@@ -147,31 +147,14 @@ class Allocator {
   uint32_t temp_regs_allocated = 0;
 };
 
-// General-purpose register allocator with in-place renaming.
-//
-// Same pool, same allocation order and the same temp reserve as
-// Allocator<Register> (permanent guest-register mappings come from the front
-// of kAllocatableRegisters, per-instruction temps from the back, and at most
-// kNumRegister - kReservedTempRegs registers are ever permanent), but it keeps
-// a per-register state instead of two counters. That lets a temp holding an
-// instruction's result be promoted to the destination guest register's
-// permanent home (PromoteTemp) while the register that held the old value is
-// released (Release), so writing a result costs no `mov mapped, temp`. A
-// released register stays unavailable until FreeTemps() at the end of the
-// instruction, so a source operand read earlier in the same instruction can
-// never be handed out again before the instruction is done with it.
+// Guest mappings grow from the front, temps from the back. A result temp
+// can become permanent. Its predecessor stays reserved until FreeTemps().
 class GpRegAllocator {
  public:
   using Register = x86_64::Assembler::Register;
   static constexpr uint32_t kReservedTempRegs = Allocator<Register>::kReservedTempRegs;
   static constexpr uint32_t kNumRegister = std::size(kAllocatableRegisters<Register>);
   static constexpr uint32_t kMaxPermanent = kNumRegister - kReservedTempRegs;
-
-  GpRegAllocator() {
-    for (auto& state : state_) {
-      state = kFree;
-    }
-  }
 
   std::optional<Register> Alloc() {
     if (!CanAddPermanent()) {
@@ -187,7 +170,9 @@ class GpRegAllocator {
     return std::nullopt;
   }
 
-  std::optional<Register> AllocTemp() { return AllocTempIf([](Register) { return true; }); }
+  std::optional<Register> AllocTemp() {
+    return AllocTempIf([](Register) { return true; });
+  }
 
   template <typename Predicate>
   std::optional<Register> AllocTempIf(Predicate allowed) {
@@ -248,7 +233,7 @@ class GpRegAllocator {
     return -1;
   }
 
-  State state_[kNumRegister];
+  State state_[kNumRegister]{};
   uint32_t permanent_count_ = 0;
 };
 

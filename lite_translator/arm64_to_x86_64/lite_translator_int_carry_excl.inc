@@ -309,6 +309,7 @@
     as_.Push(Assembler::rcx);
     as_.Push(Assembler::rdx);
     if (args.op == Op::kLdxp) {
+      // Comparing and exchanging zero reads the pair without changing its value.
       as_.Xorl(Assembler::rax, Assembler::rax);
       as_.Xorl(Assembler::rdx, Assembler::rdx);
       as_.Xorl(Assembler::rbx, Assembler::rbx);
@@ -342,6 +343,7 @@
     as_.LockCmpXchg16b({.base = *scratch, .disp = 0});
     as_.Jmp(*complete);
     as_.Bind(recovery);
+    // Restore guest mappings before the fault exit spills them.
     restore();
     ExitGeneratedCode(GetInsnAddr());
     as_.Bind(complete);
@@ -355,16 +357,26 @@
     as_.Bind(done);
     if (args.op == Op::kStxp) {
       as_.Movq(address, int32_t{0});
-      if (args.rs < 31) SetRegNoRename(args.rs, Assembler::rax);
+      if (args.rs < 31) {
+        SetRegNoRename(args.rs, Assembler::rax);
+      }
     } else if (args.op == Op::kLdxp) {
       as_.Movq(address, base);
       as_.Movq(lo, Assembler::rax);
       as_.Movq(hi, *scratch);
-      if (args.rt < 31) SetRegNoRename(args.rt, Assembler::rax);
-      if (args.rt2 < 31) SetRegNoRename(args.rt2, *scratch);
+      if (args.rt < 31) {
+        SetRegNoRename(args.rt, Assembler::rax);
+      }
+      if (args.rt2 < 31) {
+        SetRegNoRename(args.rt2, *scratch);
+      }
     } else {
-      if (args.rs < 31) SetRegNoRename(args.rs, Assembler::rax);
-      if (args.rs + 1 < 31) SetRegNoRename(args.rs + 1, *scratch);
+      if (args.rs < 31) {
+        SetRegNoRename(args.rs, Assembler::rax);
+      }
+      if (args.rs + 1 < 31) {
+        SetRegNoRename(args.rs + 1, *scratch);
+      }
     }
   }
 
@@ -380,7 +392,9 @@
         // Load-acquire: x86 TSO provides acquire semantics for all loads.
         Register res = LoadUntagged(lss, /*is_signed=*/false, /*is_64bit_target=*/true, base, 0);
         if (!success()) return;
-        if (args.rt < 31) SetRegNoRename(args.rt, res);
+        if (args.rt < 31) {
+          SetRegNoRename(args.rt, res);
+        }
         break;
       }
 
@@ -487,7 +501,9 @@
         } else if (args.size == 1) {
           as_.Andq(new_val, static_cast<int32_t>(0xFFFF));
         }
-        if (args.rt < 31) SetRegNoRename(args.rt, new_val);
+        if (args.rt < 31) {
+          SetRegNoRename(args.rt, new_val);
+        }
         break;
       }
 
@@ -523,7 +539,9 @@
           as_.Andq(addend, static_cast<int32_t>(0xFFFF));
         }
         // addend now contains old value.
-        if (args.rt < 31) SetRegNoRename(args.rt, addend);
+        if (args.rt < 31) {
+          SetRegNoRename(args.rt, addend);
+        }
         break;
       }
 
@@ -540,7 +558,9 @@
         int32_t resv_val_off = offsetof(ThreadState, cpu.reservation_value);
         as_.Movq({.base = Assembler::rbp, .disp = resv_val_off}, res);
 
-        if (args.rt < 31) SetRegNoRename(args.rt, res);
+        if (args.rt < 31) {
+          SetRegNoRename(args.rt, res);
+        }
         break;
       }
 

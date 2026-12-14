@@ -34,8 +34,7 @@ namespace berberis {
 namespace {
 
 void Finalize(LiteTranslator* translator, GuestAddr pc) {
-  // A region that ended on an unconditional transfer (B/BR/RET/SVC) already
-  // exited; a trailing exit would be unreachable code.
+  // A terminal transfer already emitted its exit.
   if (!translator->is_region_end_reached()) {
     translator->ExitRegion(pc);
   }

@@ -266,9 +266,11 @@ class SemanticsPlayer {
 
   void LogicalShiftedReg(const typename Decoder::LogicalShiftedRegArgs& args) {
     if (args.opcode == Decoder::LogicalShiftedRegOpcode::kOrr && args.src1 == 31 && !args.invert &&
-        args.shift_amount == 0) {
+        args.shift_type == Decoder::ShiftType::kLsl && args.shift_amount == 0) {
       if constexpr (requires { listener_->MoveRegister(uint8_t{}, uint8_t{}, bool{}); }) {
-        if (args.dst != 31) listener_->MoveRegister(args.dst, args.src2, args.is_64bit);
+        if (args.dst != 31) {
+          listener_->MoveRegister(args.dst, args.src2, args.is_64bit);
+        }
       } else {
         Register src = GetRegOrZero(args.src2);
         bool needs_zero_extend = !args.is_64bit && args.src2 != 31;

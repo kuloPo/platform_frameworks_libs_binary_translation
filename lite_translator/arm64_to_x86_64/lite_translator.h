@@ -20,6 +20,7 @@
 #include <array>
 #include <bitset>
 #include <cstdint>
+#include <initializer_list>
 #include <optional>
 #include <tuple>
 #include <unordered_map>
@@ -289,12 +290,12 @@ class LiteTranslator {
   // flush the state as of this instruction and leave generated code at the
   // current guest pc (the signal is then delivered by the dispatcher).
   void AddRecoveryExit(Assembler::Label* label) {
-    deferred_exits_.push_back({label, GetInsnAddr(), /* is_dispatch */ false, TakeExitSnapshot()});
+    deferred_exits_.push_back({label, GetInsnAddr(), ExitKind::kRecovery, TakeExitSnapshot()});
   }
 
   // Taken side of a conditional branch: flush and dispatch to `target`.
   void DeferSideExit(Assembler::Label* label, GuestAddr target) {
-    deferred_exits_.push_back({label, target, /* is_dispatch */ true, TakeExitSnapshot()});
+    deferred_exits_.push_back({label, target, ExitKind::kDispatch, TakeExitSnapshot()});
   }
 
   void EmitDeferredExits();
@@ -334,6 +335,19 @@ class LiteTranslator {
   void ExitRegion(GuestAddr target);
   void ExitRegionIndirect(Register target);
 
+  // Arm and x86 make different NaNs and the FP lowerings make x86's.
+  // - FMAX/FMIN/FMAXNM/FMINNM and their pairwise/across forms: the x86 lowering is wrong for any
+  //   NaN source, so such an instruction with a NaN source lane leaves the region before it runs
+  //   and runs in the interpreter (Arm's FPProcessNaNs, FPCR.DN).
+  // - FDIV and FSQRT, which make a NaN from NaN-free sources (0/0, sqrt(-x)): x86's default NaN
+  //   is negative, Arm's positive. After them, an out-of-line stub clears the sign of rd's lanes
+  //   that hold x86's default NaN, and resumes. Lanes rd's instruction does not write are zero.
+  // Not covered (the interpreter is exact; a check after every FADD/FMUL/FMADD cost matmul 25%
+  // in two-gear): the sign of NaNs FADD/FSUB/FMUL/FMA make (Inf-Inf, 0*Inf), FPCR.DN and the
+  // signalling-before-quiet order of two NaN sources in arithmetic. FP16 is not guarded.
+  void FpNaNGuardSources(std::initializer_list<uint8_t> srcs, bool is_double, int lanes);
+  void FpNaNGuardResult(uint8_t rd, bool is_double);
+
   // Mirror host MXCSR cumulative exception bits into emulated_fpsr at ARM FPSR
   // positions. Called from every region-exit path: System V x86_64 ABI lets
   // C++ runtime callees clobber MXCSR exception bits, so the capture must
@@ -345,6 +359,50 @@ class LiteTranslator {
   // Each method corresponds to a SemanticsPlayer callback.
   // Unsupported instructions set success_ = false for interpreter fallback.
   //
+
+  // FP instructions: the lowerings, wrapped in the NaN guards (see FpNaNGuardSources).
+  // Lanes per source: scalar 1, vector by Q and the element size.
+  static int FpLanes(bool q, bool is_double) { return q ? (is_double ? 2 : 4) : (is_double ? 1 : 2); }
+  void FpDataProc1(const Decoder::FpDataProc1Args& args) {
+    FpDataProc1Lowering(args);
+    if (args.opcode == 0b000011 && args.ftype <= 0b01) FpNaNGuardResult(args.rd, args.ftype == 0b01);  // FSQRT
+  }
+  void FpDataProc2(const Decoder::FpDataProc2Args& args) {
+    if (args.ftype > 0b01) return FpDataProc2Lowering(args);
+    if (args.opcode >= 0b0100 && args.opcode <= 0b0111) {  // FMAX, FMIN, FMAXNM, FMINNM
+      FpNaNGuardSources({args.rn, args.rm}, args.ftype == 0b01, 1);
+    }
+    FpDataProc2Lowering(args);
+    if (args.opcode == 0b0001) FpNaNGuardResult(args.rd, args.ftype == 0b01);  // FDIV
+  }
+  void AdvSimdThreeSame(const Decoder::AdvSimdThreeSameArgs& args) {
+    using O = Decoder::AdvSimdThreeSameOpcode;
+    const O op = args.opcode;
+    const bool min_max = op == O::kFmaxV || op == O::kFminV || op == O::kFmaxnmV ||
+                         op == O::kFminnmV || op == O::kFmaxpV || op == O::kFminpV ||
+                         op == O::kFmaxnmpV || op == O::kFminnmpV;
+    if (args.is_fp16 || (!min_max && op != O::kFdivV)) return AdvSimdThreeSameLowering(args);
+    const bool is_double = args.size & 1;
+    if (min_max) FpNaNGuardSources({args.rn, args.rm}, is_double, FpLanes(args.q, is_double));
+    AdvSimdThreeSameLowering(args);
+    if (op == O::kFdivV) FpNaNGuardResult(args.rd, is_double);
+  }
+  void AdvSimdTwoRegMisc(const Decoder::AdvSimdTwoRegMiscArgs& args) {
+    using O = Decoder::AdvSimdTwoRegMiscOpcode;
+    const bool across_min_max = args.opcode == O::kFmaxv || args.opcode == O::kFminv ||
+                               args.opcode == O::kFmaxnmv || args.opcode == O::kFminnmv;
+    if (across_min_max && !args.is_fp16) FpNaNGuardSources({args.rn}, /*is_double=*/false, 4);  // .4S
+    AdvSimdTwoRegMiscLowering(args);
+    if (args.opcode == O::kFsqrtV && !args.is_fp16) FpNaNGuardResult(args.rd, args.size & 1);
+  }
+  void AdvSimdScalarPairwise(const Decoder::AdvSimdScalarPairwiseArgs& args) {
+    using O = Decoder::AdvSimdScalarPairwiseOpcode;
+    if (args.opcode == O::kAddp || args.opcode == O::kFaddpScalar || args.is_fp16) {
+      return AdvSimdScalarPairwiseLowering(args);
+    }
+    FpNaNGuardSources({args.rn}, args.size & 1, 2);
+    AdvSimdScalarPairwiseLowering(args);
+  }
 
   // integer data-processing, branches, scalar load/store, system handlers (see lite_translator_integer_ctrl.inc).
 #include "lite_translator_integer_ctrl.inc"
@@ -865,10 +923,11 @@ class LiteTranslator {
   GuestAddr pc_;
   const GuestAddr start_pc_;
 
+  enum class ExitKind { kRecovery, kDispatch, kInterpret };
   struct DeferredExit {
     Assembler::Label* label;
     GuestAddr target;
-    bool is_dispatch;
+    ExitKind kind;
     ExitSnapshot snapshot;
   };
 
@@ -888,6 +947,16 @@ class LiteTranslator {
   bool mapped_after_loop_head_ = false;
   bool saw_self_back_edge_ = false;
   std::vector<DeferredExit> deferred_exits_;
+
+  // Out-of-line stubs of FpNaNGuardResult, with two free temporaries.
+  struct NaNSignFix {
+    AssemblerBase::Label* label;
+    AssemblerBase::Label* resume;
+    SimdRegister t1, t2;
+    uint8_t v;
+    bool is_double;
+  };
+  std::vector<NaNSignFix> nan_sign_fixes_;
 };
 
 }  // namespace berberis

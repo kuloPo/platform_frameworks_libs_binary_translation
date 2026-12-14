@@ -237,7 +237,9 @@ void LiteTranslator::EmitDeferredExits() {
     fp_dirty_ = exit.snapshot.fp_dirty;
     EmitMxcsrToFpsrMirror();
     fp_dirty_ = saved_fp_dirty;
-    if (exit.is_dispatch && params_.allow_dispatch) {
+    if (exit.kind == ExitKind::kInterpret) {
+      EmitInterpretInsn(&as_, exit.target);
+    } else if (exit.kind == ExitKind::kDispatch && params_.allow_dispatch) {
       EmitDirectDispatch(&as_, exit.target, /* check_pending_signals */ true);
     } else {
       as_.Movq(as_.rax, exit.target);
@@ -245,6 +247,78 @@ void LiteTranslator::EmitDeferredExits() {
     }
   }
   deferred_exits_.clear();
+  for (const auto& fix : nan_sign_fixes_) {
+    as_.Bind(fix.label);
+    const int32_t v = VRegOffset(fix.v);
+    // t1 = lanes equal to x86's default NaN (FP32 0xFFC00000, FP64 0xFFF8000000000000).
+    as_.Pcmpeqd(fix.t1, fix.t1);
+    if (fix.is_double) {
+      as_.Psllq(fix.t1, int8_t{51});
+      as_.Pcmpeqd(fix.t1, {.base = as_.rbp, .disp = v});
+      as_.Pshufd(fix.t2, fix.t1, static_cast<int8_t>(0b10'11'00'01));  // both dwords of a lane must match
+      as_.Pand(fix.t1, fix.t2);
+      as_.Psllq(fix.t1, int8_t{63});
+    } else {
+      as_.Pslld(fix.t1, int8_t{22});
+      as_.Pcmpeqd(fix.t1, {.base = as_.rbp, .disp = v});
+      as_.Pslld(fix.t1, int8_t{31});
+    }
+    as_.Pandn(fix.t1, {.base = as_.rbp, .disp = v});  // their sign cleared: Arm's default NaN
+    as_.Movdqu({.base = as_.rbp, .disp = v}, fix.t1);
+    as_.Jmp(*fix.resume);
+  }
+  nan_sign_fixes_.clear();
+}
+
+void LiteTranslator::FpNaNGuardSources(std::initializer_list<uint8_t> srcs,
+                                       bool is_double,
+                                       int lanes) {
+  SimdRegister any = AllocTempSimdReg();
+  SimdRegister x = AllocTempSimdReg();
+  Register mask = AllocTempReg();
+  if (!success()) return;
+  bool first = true;
+  for (uint8_t src : srcs) {
+    SimdRegister dst = first ? any : x;
+    LoadVReg(dst, src);
+    if (is_double) {
+      as_.Cmpunordpd(dst, dst);
+    } else {
+      as_.Cmpunordps(dst, dst);
+    }
+    if (!first) as_.Por(any, x);
+    first = false;
+  }
+  if (is_double) {
+    as_.Movmskpd(mask, any);
+  } else {
+    as_.Movmskps(mask, any);
+  }
+  as_.Testl(mask, (1 << lanes) - 1);
+  Assembler::Label* exit = as_.MakeLabel();
+  as_.Jcc(Assembler::Condition::kNotZero, *exit);
+  deferred_exits_.push_back({exit, GetInsnAddr(), ExitKind::kInterpret, TakeExitSnapshot()});
+}
+
+void LiteTranslator::FpNaNGuardResult(uint8_t rd, bool is_double) {
+  SimdRegister x = AllocTempSimdReg();
+  SimdRegister t2 = AllocTempSimdReg();  // for the stub only
+  Register mask = AllocTempReg();
+  if (!success()) return;
+  LoadVReg(x, rd);
+  if (is_double) {
+    as_.Cmpunordpd(x, x);
+    as_.Movmskpd(mask, x);
+  } else {
+    as_.Cmpunordps(x, x);
+    as_.Movmskps(mask, x);
+  }
+  as_.Testl(mask, mask);
+  Assembler::Label* fix = as_.MakeLabel();
+  Assembler::Label* resume = as_.MakeLabel();
+  as_.Jcc(Assembler::Condition::kNotZero, *fix);
+  as_.Bind(resume);
+  nan_sign_fixes_.push_back({fix, resume, x, t2, rd, is_double});
 }
 
 //

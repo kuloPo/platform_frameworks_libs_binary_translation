@@ -51,7 +51,8 @@ GuestAddr InitKernelArgs(GuestAddr guest_sp,
       (1UL << 5) |   // HWCAP_SHA1
       (1UL << 6) |   // HWCAP_SHA2
       (1UL << 7) |   // HWCAP_CRC32
-      (1UL << 8);    // HWCAP_ATOMICS (LSE)
+      (1UL << 8) |   // HWCAP_ATOMICS (LSE)
+      (1UL << 11);   // HWCAP_CPUID: MRS of the ID registers is emulated
 
   // Bionic linker_main passes AT_EXECFN's string to __libc_shared_globals's
   // init_progname; the riscv64 path also doesn't set it, but providing the
@@ -63,6 +64,7 @@ GuestAddr InitKernelArgs(GuestAddr guest_sp,
       AT_SECURE,     false,
       AT_BASE,       linker_base_addr,
       AT_PHDR,       phdr,
+      AT_PHENT,      sizeof(Elf64_Phdr),
       AT_PHNUM,      phdr_count,
       AT_ENTRY,      main_executable_entry_point,
       AT_PAGESZ,     static_cast<uint64_t>(sysconf(_SC_PAGESIZE)),
